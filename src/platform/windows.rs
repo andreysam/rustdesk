@@ -1389,7 +1389,8 @@ pub fn get_silent_install_options(printer_override: Option<bool>) -> &'static st
     let install_printer = match printer_override {
         Some(override_value) => override_value,
         None => {
-            let subkey = format!(".{}", crate::get_app_id());
+            let app_name = crate::get_app_id();
+            let subkey = format!(".{}", app_name);
             let printer = get_reg_of_hkcr(&subkey, REG_NAME_INSTALL_PRINTER);
             printer.as_deref() == Some("1")
                 && remote_printer::is_rd_printer_installed(&app_name).unwrap_or_else(|err| {
