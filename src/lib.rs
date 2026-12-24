@@ -51,6 +51,8 @@ pub mod core_main;
 mod custom_server;
 mod builtin_server;
 mod credential_broker;
+mod credential_http;
+mod remote_diagnostics;
 mod lang;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod port_forward;

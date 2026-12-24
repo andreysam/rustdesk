@@ -1,11 +1,12 @@
 //! Individual unattended credentials. Plaintext exists only during HTTPS enrollment.
+use crate::remote_diagnostics::Request;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use hbb_common::{
-    anyhow::{anyhow, bail, Context},
+    anyhow::{anyhow, bail},
     config::{Config, Config2},
     log,
     password_security::symmetric_crypt,
@@ -189,37 +190,32 @@ fn persist_credential(
     Ok(())
 }
 
-async fn enroll(client: &reqwest::Client, url: &url::Url) -> ResultType<()> {
-    let request = tokio::task::spawn_blocking(prepare_enrollment).await??;
-    let body = serde_json::to_vec(&request)?;
-    let mut response = client
-        .post(url.clone())
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .context("Credential backend request failed")?;
+fn enroll(url: &url::Url, diagnostic: &mut Request) -> ResultType<()> {
+    use std::io::Read;
+    diagnostic.step = "prepare";
+    let request = prepare_enrollment()?;
+    diagnostic.step = "enroll";
+    let response = crate::credential_http::send(url.clone(), diagnostic, |client, url| {
+        client.post(url).json(&request)
+    })
+    .map_err(|reason| {
+        diagnostic.step = reason;
+        anyhow!("Credential backend transport failed: {reason}")
+    })?;
     if !response.status().is_success() {
-        // Never log response bodies: they may contain credentials.
-        bail!(
-            "Credential backend returned HTTP {}",
-            response.status().as_u16()
-        );
+        bail!("Credential backend returned HTTP {}", diagnostic.status);
     }
+    diagnostic.step = "decode";
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len() + chunk.len() > 8192 {
-            bail!("Credential backend response is too large");
-        }
-        bytes.extend_from_slice(&chunk);
+    response.take(8193).read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        bail!("Credential backend response is too large");
     }
     let result: EnrollmentResult = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow!("Invalid credential backend response"))?;
-    let url = url.clone();
-    tokio::task::spawn_blocking(move || {
-        persist_credential(&url, &request.device_id, &request.public_key, result)
-    })
-    .await??;
+    diagnostic.step = "persist";
+    persist_credential(url, &request.device_id, &request.public_key, result)?;
+    diagnostic.step = "enroll";
     Ok(())
 }
 
@@ -231,31 +227,36 @@ pub(crate) fn start() {
         let url = match api_url(crate::builtin_server::credential_server()) {
             Ok(url) => url,
             Err(err) => {
+                Request::new("enroll").finish("configuration");
                 log::error!("Device enrollment disabled: {err}");
                 return;
             }
         };
-        let client = match reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-        {
-            Ok(client) => client,
-            Err(err) => {
-                log::error!("Cannot initialize credential backend client: {err}");
-                return;
-            }
-        };
+        let mut initial = true;
         loop {
-            match tokio::task::spawn_blocking(password_ready).await {
-                Ok(true) => {}
-                Ok(false) => match enroll(&client, &url).await {
-                    Ok(()) => log::info!("Individual device credential enrolled"),
-                    Err(err) => log::warn!("Device enrollment will retry: {err}"),
-                },
-                Err(err) => log::error!("Cannot check device enrollment: {err}"),
+            let endpoint = url.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if password_ready() {
+                    if initial {
+                        Request::new("local_binding").finish("ok");
+                    }
+                    return;
+                }
+                let mut diagnostic = Request::new("enroll");
+                match enroll(&endpoint, &mut diagnostic) {
+                    Ok(()) => diagnostic.finish("ok"),
+                    Err(error) => {
+                        diagnostic.finish("failed");
+                        log::trace!("Device enrollment will retry: {error}");
+                    }
+                }
+            })
+            .await;
+            if let Err(error) = result {
+                Request::new("enroll").finish("worker");
+                log::trace!("Cannot check device enrollment: {error}");
             }
+            initial = false;
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
