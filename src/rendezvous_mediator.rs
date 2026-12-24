@@ -20,7 +20,7 @@ use hbb_common::{
     protobuf::Message as _,
     rendezvous_proto::*,
     sleep,
-    socket_client::{self, connect_tcp, is_ipv4, new_direct_udp_for, new_udp_for},
+    socket_client::{self, is_ipv4, new_direct_udp_for},
     tokio::{
         self, select,
         sync::{mpsc, Mutex, Notify},
@@ -34,6 +34,7 @@ use base::config::keys::*;
 
 use crate::{
     check_port,
+    remote_network::{self, connect_tcp},
     server::{check_zombie, new as new_server, ConnectionMeta, ServerPtr},
 };
 
@@ -416,7 +417,7 @@ impl RendezvousMediator {
     pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start udp: {host}");
-        let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
+        let (mut socket, mut addr) = remote_network::registration(&host, CONNECT_TIMEOUT, None).await?;
         let mut rz = Self {
             addr: addr.clone(),
             host: host.clone(),
@@ -506,10 +507,27 @@ impl RendezvousMediator {
                     if timeout || (last_register_sent.is_none() && expired) {
                         if timeout {
                             fails += 1;
+                            if fails % MAX_FAILS1 == 0 && remote_network::direct_domain(&host) {
+                                if fails == MAX_FAILS1 {
+                                    crate::remote_diagnostics::route_failure("udp_registration", match &addr {
+                                        TargetAddr::Ip(peer) => Some(peer.port()),
+                                        _ => None,
+                                    });
+                                }
+                                match remote_network::registration(&host, CONNECT_TIMEOUT, Some(&addr)).await {
+                                    Ok((next, target)) => {
+                                        socket = next;
+                                        rz.addr = target.clone();
+                                        addr = target;
+                                    }
+                                    Err(err) => log::trace!("Registration route unavailable: {err}"),
+                                }
+                                last_dns_check = Instant::now();
+                            }
                             if fails >= MAX_FAILS2 {
                                 Config::update_latency(&host, -1);
                                 old_latency = 0;
-                                if last_dns_check.elapsed().as_millis() as i64 > DNS_INTERVAL {
+                                if !remote_network::direct_domain(&host) && last_dns_check.elapsed().as_millis() as i64 > DNS_INTERVAL {
                                     // in some case of network reconnect (dial IP network),
                                     // old UDP socket not work any more after network recover
                                     if let Some((s, new_addr)) = socket_client::rebind_udp_for(&rz.host).await? {
