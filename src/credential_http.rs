@@ -11,7 +11,14 @@ use url::Url;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn builder() -> ClientBuilder {
-    Client::builder()
+    let client = Client::builder();
+    #[cfg(windows)]
+    let client = if crate::platform::windows::is_win_10_or_greater() {
+        client
+    } else {
+        client.use_rustls_tls()
+    };
+    client
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -112,4 +119,19 @@ pub fn send(
     request.server = response.remote_addr();
     request.status = response.status().as_u16();
     Ok(response)
+}
+
+#[test]
+fn refused_enrollment_connection_is_distinct_from_tls_failure() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let error = builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("https://{addr}/credentials/healthz"))
+        .send()
+        .unwrap_err();
+    assert_eq!(network_error(&error), "connection_refused");
 }

@@ -16,7 +16,7 @@ fn client() -> Option<Arc<Client>> {
             if dsn.is_empty() || cfg!(test) {
                 return None;
             }
-            // Keep diagnostics independent of the OS TLS provider used for enrollment.
+            // Diagnostics must also work on Windows installations with older Schannel.
             let transport = reqwest::Client::builder().use_rustls_tls().build().ok()?;
             let options = ClientOptions {
                 transport: Some(Arc::new(
@@ -161,6 +161,16 @@ pub fn network_error(error: &reqwest::Error) -> &'static str {
     use std::error::Error;
     let mut source = error.source();
     while let Some(err) = source {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "connection_refused",
+                ErrorKind::ConnectionReset => return "connection_reset",
+                ErrorKind::TimedOut => return "timeout",
+                ErrorKind::PermissionDenied => return "permission_denied",
+                _ => {}
+            }
+        }
         let cause = err.to_string().to_ascii_lowercase();
         if cause.contains("certificate") || cause.contains("tls") || cause.contains("ssl") {
             return "tls";
